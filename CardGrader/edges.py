@@ -3,6 +3,7 @@ import numpy as np
 from config import (
     CARD_W, CARD_H, BORDER_MARGIN, CARD_CORNER_RADIUS, EDGE_INSET, WHITE_OUTER_TOUCH,
     WHITE_S_MAX, WHITE_V_MIN, WHITE_MIN_AREA, WHITE_CONTRAST, WHITE_REF_DEPTH,
+    WHITE_SAT_REF_MIN, WHITE_SAT_FRAC, WHITE_SAT_V_FRAC,
 )
 
 
@@ -41,20 +42,19 @@ def _side_masks(h, w, margin):
     return out
 
 
-def _reference_v(v, masks):
+def _reference_v(v, masks, k=15, q=50):
     """Per randpixel de typische helderheid van de randkleur NET achter de rand (dieper in de kaart).
     Holo-strepen lopen door tot daar en vallen dus niet op; echte witte slijtage wel."""
     h, w = v.shape
     d0, d1 = WHITE_REF_DEPTH
     vf = v.astype(np.float32)
-    k = 15
     def smooth(a):
         pad = np.pad(a, k // 2, mode="edge")
-        return np.median(np.lib.stride_tricks.sliding_window_view(pad, k), axis=1)
-    ref_l = smooth(np.median(vf[:, d0:d1], axis=1))
-    ref_r = smooth(np.median(vf[:, w - d1:w - d0], axis=1))
-    ref_t = smooth(np.median(vf[d0:d1, :], axis=0))
-    ref_b = smooth(np.median(vf[h - d1:h - d0, :], axis=0))
+        return np.percentile(np.lib.stride_tricks.sliding_window_view(pad, k), q, axis=1)
+    ref_l = smooth(np.percentile(vf[:, d0:d1], q, axis=1))
+    ref_r = smooth(np.percentile(vf[:, w - d1:w - d0], q, axis=1))
+    ref_t = smooth(np.percentile(vf[d0:d1, :], q, axis=0))
+    ref_b = smooth(np.percentile(vf[h - d1:h - d0, :], q, axis=0))
     ref = np.zeros((h, w), np.float32)
     ref[:, :] = 0
     ref[masks["left"] > 0] = np.broadcast_to(ref_l[:, None], (h, w))[masks["left"] > 0]
@@ -80,7 +80,21 @@ def detect_white_edges(card, margin=BORDER_MARGIN):
 
     # 1. Wit = lage verzadiging EN hoge helderheid EN duidelijk helderder dan de randkleur erachter
     white = ((s < WHITE_S_MAX) & (v > WHITE_V_MIN) &
-             (v.astype(np.float32) - ref_v > WHITE_CONTRAST)).astype(np.uint8) * 255
+             (v.astype(np.float32) - ref_v > WHITE_CONTRAST))
+    # 1b. Gekleurde rand (geel, blauw...): wit is daar niet per se helderder dan de rand (zeker bij lage
+    #     belichting), maar wel duidelijk ONVERZADIGD terwijl de rand erachter sterk gekleurd is.
+    # randkleur-verzadiging robuust schatten (breed venster, hoog percentiel): een kreuk of slijtplek vlak
+    # naast de rand mag de referentie niet omlaag trekken
+    ref_s = _reference_v(s, masks, k=61, q=75)
+    ref_s_lo = _reference_v(s, masks, k=121, q=25)
+    uniform = ref_s_lo > 0.6 * ref_s                   # alleen effen gekleurde randen (geen holo/patroonrand)
+    rc = int(1.6 * CARD_CORNER_RADIUS * w)             # hoeken: afronding/achtergrond mengt -> niet met dit criterium
+    yy, xx = np.mgrid[0:h, 0:w]
+    corner = ((np.minimum(xx, w - 1 - xx) < rc) & (np.minimum(yy, h - 1 - yy) < rc))
+    white |= ((ref_s > WHITE_SAT_REF_MIN) & uniform & ~corner &
+              (s.astype(np.float32) < WHITE_SAT_FRAC * ref_s) &
+              (v.astype(np.float32) > WHITE_SAT_V_FRAC * ref_v))
+    white = white.astype(np.uint8) * 255
 
     # 2. Alleen de smalle randzone van het afgeronde kaartvlak (geen hoeken-achtergrond)
     border_zone = np.zeros((h, w), np.uint8)
@@ -116,6 +130,39 @@ def detect_white_edges(card, margin=BORDER_MARGIN):
         cnt = int((cv2.bitwise_and(clean, m) > 0).sum())
         per_side[side] = float(round(cnt / area * 100, 3))
 
+    return clean, per_side, boxes
+
+
+def detect_white_edges_multi(cards, margin=BORDER_MARGIN, min_frac=0.4):
+    """Witte randen over meerdere uitgelijnde opnames (verschillende kantelhoeken/LED's). Glans van een LED
+    lijkt op wit maar verschuift per lichtrichting; echte slijtage blijft. Een pixel telt als wit als hij in
+    minstens min_frac van de opnames (min. 2) wit is."""
+    if len(cards) < 3:
+        return detect_white_edges(cards[0], margin)
+    h, w = cards[0].shape[:2]
+    k = np.ones((5, 5), np.uint8)
+    votes = np.zeros((h, w), np.int16)
+    anyw = np.zeros((h, w), bool)
+    for c in cards:
+        m, _, _ = detect_white_edges(c, margin)
+        votes += (cv2.dilate(m, k) > 0)
+        anyw |= m > 0
+    need = max(2, int(np.ceil(min_frac * len(cards))))
+    voted = ((votes >= need) & anyw).astype(np.uint8) * 255
+    voted = cv2.morphologyEx(voted, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
+    masks = _side_masks(h, w, margin)
+    contours, _ = cv2.findContours(voted, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    clean = np.zeros_like(voted)
+    boxes = []
+    for c in contours:
+        if cv2.contourArea(c) < WHITE_MIN_AREA:
+            continue
+        cv2.drawContours(clean, [c], -1, 255, -1)
+        boxes.append(cv2.boundingRect(c))
+    per_side = {}
+    for side, m in masks.items():
+        area = max(int((m > 0).sum()), 1)
+        per_side[side] = float(round(int((cv2.bitwise_and(clean, m) > 0).sum()) / area * 100, 3))
     return clean, per_side, boxes
 
 

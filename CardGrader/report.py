@@ -27,15 +27,25 @@ def _white_score(per_side_pct):
     return round(max(0.0, 10.0 - (worst / 5.0) * 10.0), 1)
 
 
-def _scratch_score(n_scratches, total_scratch_area):
-    """Vuistregel: 0 krassen = 10, daarna lineair omlaag."""
-    penalty = min(10.0, n_scratches * 0.8 + total_scratch_area / 400.0)
+def _scratch_score(n_scratches, total_len_mm):
+    """Vuistregel: 0 krassen = 10; per kras 0,8 punt + 1 punt per 10 mm totale kraslengte."""
+    penalty = min(10.0, n_scratches * 0.8 + total_len_mm / 10.0)
     return round(max(0.0, 10.0 - penalty), 1)
 
 
-def build_report(centering, white_per_side, scratches, scratches_skipped=False):
+def _dent_score(n_dents, total_area_mm2):
+    """Vuistregel (niet gekalibreerd): 0 deuken = 10; elke deuk en elke mm2 kost punten."""
+    penalty = min(10.0, n_dents * 1.5 + total_area_mm2 / 4.0)
+    return round(max(0.0, 10.0 - penalty), 1)
+
+
+def build_report(centering, white_per_side, scratches, scratches_skipped=False,
+                 dents=None, scan_info=None):
+    """dents: lijst dicts uit dents.detect_dents (of None = niet gemeten)."""
     # Krassen-totaaloppervlak
     scratch_area = sum(cv2.contourArea(c) for c in scratches)
+    from config import PX_PER_MM
+    scratch_len_mm = sum(max(cv2.minAreaRect(c)[1]) for c in scratches) / PX_PER_MM
 
     scores = {
         # We geven 'centering' nu mee aan de functie
@@ -47,12 +57,24 @@ def build_report(centering, white_per_side, scratches, scratches_skipped=False):
         "white_edges": float(_white_score(white_per_side)),
     }
     if not scratches_skipped:
-        scores["scratches"] = float(_scratch_score(len(scratches), scratch_area))
+        scores["scratches"] = float(_scratch_score(len(scratches), scratch_len_mm))
+    dent_area = sum(d["area_mm2"] for d in dents) if dents else 0.0
+    if dents is not None:
+        scores["dents"] = float(_dent_score(len(dents), dent_area))
 
     # Overgeslagen onderdelen tellen niet mee (anders trekt een nep-10 het gemiddelde omhoog)
     overall = float(round(np.mean(list(scores.values())), 1))
 
-    return {
+    dents_report = {"skipped": True}
+    if dents is not None:
+        dents_report = {
+            "skipped": False,
+            "count": int(len(dents)),
+            "total_area_mm2": float(round(dent_area, 1)),
+            "items": [{"kind": d["kind"], "area_mm2": float(round(d["area_mm2"], 1)),
+                       "center_px": [int(d["center"][0]), int(d["center"][1])]} for d in dents],
+        }
+    out = {
         "centering": centering,
         "white_edges": {
             "per_side_pct": white_per_side,
@@ -62,11 +84,16 @@ def build_report(centering, white_per_side, scratches, scratches_skipped=False):
         "scratches": {
             "count": int(len(scratches)),
             "total_area": float(round(scratch_area, 1)),
+            "total_length_mm": float(round(scratch_len_mm, 1)),
             "skipped": bool(scratches_skipped),
         },
+        "dents": dents_report,
         "scores_0_10": scores,
         "overall_0_10": overall,
     }
+    if scan_info:
+        out["scan"] = scan_info
+    return out
 
 
 def save_report(report, out_dir=REPORT_DIR, prefix="kaart"):
@@ -101,8 +128,25 @@ def save_report(report, out_dir=REPORT_DIR, prefix="kaart"):
             f.write("Krassen: overgeslagen (geen glare-foto)\n\n")
         else:
             f.write(f"Krassen: {s['count']} gedetecteerd, "
-                    f"totaaloppervlak = {s['total_area']} px\n")
+                    f"totale lengte = {s.get('total_length_mm', 0)} mm\n")
             f.write(f"  -> score: {report['scores_0_10']['scratches']}/10\n\n")
+
+        d = report.get("dents", {"skipped": True})
+        if d.get("skipped"):
+            f.write("Deuken/kreuken: niet gemeten (geen LED-opnames)\n\n")
+        else:
+            f.write(f"Deuken/kreuken: {d['count']} gedetecteerd, totaal {d['total_area_mm2']} mm2\n")
+            for it in d["items"]:
+                f.write(f"  {it['kind']:6s} {it['area_mm2']:6.1f} mm2 op x={it['center_px'][0]}, y={it['center_px'][1]}\n")
+            f.write(f"  -> score: {report['scores_0_10']['dents']}/10\n\n")
+
+        sc = report.get("scan")
+        if sc:
+            f.write(f"Scan: {sc['frames_used']} van {sc['frames_total']} opnames gebruikt "
+                    f"(kantelhoeken {sc['tilts']}, LED's {sc['leds']})\n")
+            for w_ in sc.get("warnings", []):
+                f.write(f"  ! {w_}\n")
+            f.write("\n")
 
         g = report.get("geometry")
         if g and not g["flat_ok"]:

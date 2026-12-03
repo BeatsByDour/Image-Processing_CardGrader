@@ -142,11 +142,23 @@ def _find_rect(img):
     return (cx / sc, cy / sc, Wc / sc, Hc / sc, th), cur
 
 
+import threading as _threading
+_BLUR_CACHE = _threading.local()      # per draad: live-detectie en analyse lopen tegelijk
+
+
+def _blur_cached(img):
+    key = (id(img), img.shape, int(img[::97, ::89].sum()))
+    if getattr(_BLUR_CACHE, "key", None) != key:
+        _BLUR_CACHE.key = key
+        _BLUR_CACHE.val = cv2.GaussianBlur(img, (0, 0), 1.5).astype(np.float32)
+    return _BLUR_CACHE.val
+
+
 def _refine_side_lines(img, rect, band_frac=0.03):
     """Verfijnt elke zijde: 80 meetpunten stemmen op de positie van een randlijn; kies de
     BUITENSTE goed ondersteunde lijn (kaartrand i.p.v. holo-binnenrand) en fit daarop."""
     cx, cy, W, H, th = rect
-    blur = cv2.GaussianBlur(img, (0, 0), 1.5).astype(np.float32)
+    blur = _blur_cached(img)
     c, s = np.cos(th), np.sin(th)
     u = np.array([c, s]); v = np.array([-s, c])
     center = np.array([cx, cy])
@@ -162,13 +174,16 @@ def _refine_side_lines(img, rect, band_frac=0.03):
         sgn = 1.0 if half_off > 0 else -1.0
         out_dir = normal * sgn
         samples = []     # per meetpunt: lijst van (t_pos, offset) pieken
-        for t in np.linspace(-0.5 + CORNER_SKIP, 0.5 - CORNER_SKIP, nS):
-            base = center + axis_dir * t * length + normal * half_off
-            o = offs - band_in                                        # van -band_in (binnen) tot +band_out (buiten)
-            samp = base[None, :] + o[:, None] * out_dir[None, :]
-            mx = np.clip(samp[:, 0], 0, img.shape[1] - 1.001).astype(np.float32).reshape(-1, 1)
-            my = np.clip(samp[:, 1], 0, img.shape[0] - 1.001).astype(np.float32).reshape(-1, 1)
-            vals = np.stack([cv2.remap(blur[:, :, k], mx, my, cv2.INTER_LINEAR)[:, 0] for k in range(3)], 1)
+        o = offs - band_in                                            # van -band_in (binnen) tot +band_out (buiten)
+        ts = np.linspace(-0.5 + CORNER_SKIP, 0.5 - CORNER_SKIP, nS)
+        # alle meetpunten van deze zijde in een keer bemonsteren (een remap i.p.v. 240)
+        bases = center[None, :] + np.outer(ts * length, axis_dir) + normal[None, :] * half_off      # (nS, 2)
+        samp = bases[:, None, :] + o[None, :, None] * out_dir[None, None, :]                     # (nS, L, 2)
+        mx = np.clip(samp[..., 0], 0, img.shape[1] - 1.001).astype(np.float32)
+        my = np.clip(samp[..., 1], 0, img.shape[0] - 1.001).astype(np.float32)
+        allvals = cv2.remap(blur, mx, my, cv2.INTER_LINEAR)                                     # (nS, L, 3)
+        for ti, t in enumerate(ts):
+            vals = allvals[ti].reshape(len(o), -1)
             K = EDGE_SPAN
             d = np.zeros(len(vals))
             d[K:-K] = np.abs(vals[2 * K:] - vals[:-2 * K]).max(axis=1)   # verschil over 2K px: ook zachte randen
@@ -250,7 +265,237 @@ def trim_uniform_borders(img, std_max=1.5, min_frac=0.06, extra=5):
     return img[t:h - b, l:w - r], (l, t)
 
 
+LAST_PLATE = {"bbox": None}
+
+
+def _plate_hole_rect(dark, s):
+    H, W = dark.shape
+    d8 = cv2.morphologyEx(dark.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+    n, lab, st, _ = cv2.connectedComponentsWithStats(d8, connectivity=8)
+    best = None
+    for i in range(1, n):
+        x, y, w_, h_, a = st[i]
+        if a < 0.05 * H * W or not (x < W / 2 < x + w_ and y < H / 2 < y + h_):
+            continue
+        comp = (lab == i).astype(np.uint8) * 255
+        cnts, hier = cv2.findContours(comp, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+        if hier is None:
+            continue
+        for c, hh in zip(cnts, hier[0]):
+            if hh[3] < 0:                       # alleen gaten (binnencontouren)
+                continue
+            area = cv2.contourArea(c)
+            if area < 0.04 * H * W:
+                continue
+            (cx, cy), (w, h), ang = cv2.minAreaRect(c)
+            if w > h:
+                w, h, ang = h, w, ang + 90
+            if h <= 0 or abs(w / h - CARD_ASPECT) > 0.08 or area < 0.85 * w * h:
+                continue
+            if best is None or area > best[0]:
+                best = (area, (cx / s, cy / s, w / s, h / s, float(np.deg2rad(ang))))
+    if best is None:
+        return None
+    LAST_PLATE["bbox"] = None
+    return best[1]
+
+
+def _eroded_light_rect(dark, s, k=7):
+    """Lichte vlakken met smalle 'bruggen' naar de omgeving (spleet naast de plaat, ribbels in de plaat):
+    licht eroderen zodat de bruggen breken, dan het component met kaartvorm (convex omhulsel)."""
+    H, W = dark.shape
+    light = (~dark).astype(np.uint8) * 255
+    er = cv2.erode(light, np.ones((k, k), np.uint8))
+    n, lab, st, cent = cv2.connectedComponentsWithStats(er, connectivity=4)
+    best = None
+    for i in range(1, n):
+        a = st[i, cv2.CC_STAT_AREA]
+        if a < 0.02 * H * W:
+            continue
+        x, y, w_, h_ = st[i, :4]
+        if x <= 1 or y <= 1 or x + w_ >= W - 1 or y + h_ >= H - 1:
+            continue                               # raakt de beeldrand: achtergrond, geen kaart
+        pts = cv2.findNonZero((lab == i).astype(np.uint8))
+        hull = cv2.convexHull(pts)
+        ha = cv2.contourArea(hull)
+        (cx, cy), (w, h), ang = cv2.minAreaRect(hull)
+        if w > h:
+            w, h, ang = h, w, ang + 90
+        w, h = w + k - 1, h + k - 1                 # erosie terugdraaien
+        if h <= 0 or abs(w / h - CARD_ASPECT) > 0.08 or ha < 0.85 * (w - k) * (h - k) or a < 0.25 * w * h:
+            continue
+        if best is None or ha > best[0]:
+            best = (ha, (cx / s, cy / s, w / s, h / s, float(np.deg2rad(ang))))
+    if best is None:
+        return None
+    LAST_PLATE["bbox"] = None
+    return best[1]
+
+
+def _dark_threshold(v):
+    """Drempel 'plaat = donker', aangepast aan de belichting: net boven het donkerste niveau in het midden
+    van het beeld (de plaat), begrensd door config.DARK_V_MAX."""
+    import config as C
+    H, W = v.shape
+    c = v[int(0.15 * H):int(0.85 * H), int(0.25 * W):int(0.75 * W)]
+    p10 = float(np.percentile(c, 10))
+    return float(np.clip(2.2 * p10 + 15, 28, C.DARK_V_MAX))
+
+
+def _dark_plate_rect(img):
+    """
+    Rig: de kaart ligt op een zwarte plaat. Zoek een licht, rechthoekig vlak met kaartverhouding dat rondom
+    door donker (de plaat) omgeven is. Donkere delen IN de kaart (holo, zwarte illustratie) tellen mee zolang
+    de kaartrand licht is (gaten worden opgevuld). Retourneert (cx, cy, W, H, theta) of None.
+    """
+    import config as C
+    LAST_PLATE["bbox"] = None
+    s = min(1.0, 640.0 / max(img.shape[:2]))
+    small = cv2.resize(img, None, fx=s, fy=s, interpolation=cv2.INTER_AREA) if s < 1 else img
+    v = cv2.GaussianBlur(cv2.cvtColor(small, cv2.COLOR_BGR2HSV)[..., 2], (0, 0), 1.5)
+    dark = v < _dark_threshold(v)
+    H, W = dark.shape
+    # 0) Gat-methode: de plaat is een donkere ring rond de kaart (mag de beeldrand raken als de camera dichtbij
+    #    staat). Het grootste gat in de grootste donkere component rond het beeldmidden = de kaart.
+    rect0 = _plate_hole_rect(dark, s)
+    if rect0 is None:
+        rect0 = _eroded_light_rect(dark, s)
+    if rect0 is not None:
+        return rect0
+    # De plaat: grote donkere stukken in het midden van het beeld (kan door vingergrepen/LED-glans in stukken
+    # uiteenvallen). Alles buiten hun convex omhulsel telt niet mee, zodat de kaart niet via de vingergrepen
+    # met de lichte achtergrond verbonden raakt.
+    n, lab, stats, cent = cv2.connectedComponentsWithStats(dark.astype(np.uint8), connectivity=8)
+    def _touches(i):
+        x, y, w_, h_ = stats[i, :4]
+        return int(x <= 1) + int(y <= 1) + int(x + w_ >= W - 1) + int(y + h_ >= H - 1)
+    sel = [i for i in range(1, n) if stats[i, cv2.CC_STAT_AREA] >= 0.01 * H * W and 0.2 * W < cent[i][0] < 0.8 * W
+           and 0.1 * H < cent[i][1] < 0.9 * H and _touches(i) < 2]     # kabels/schaduw langs de beeldrand niet
+    if sel:
+        # alleen de stukken van de plaat zelf: even breed als het grootste stuk en er horizontaal mee overlappend
+        # (servo, kabels en schaduwen hebben een andere breedte/positie)
+        big = max(sel, key=lambda i: stats[i, cv2.CC_STAT_AREA])
+        bx0 = stats[big, cv2.CC_STAT_LEFT]
+        bw = stats[big, cv2.CC_STAT_WIDTH]
+        def _same_plate(i):
+            x0, w_ = stats[i, cv2.CC_STAT_LEFT], stats[i, cv2.CC_STAT_WIDTH]
+            ov = min(bx0 + bw, x0 + w_) - max(bx0, x0)
+            return w_ >= 0.8 * bw and ov >= 0.8 * min(bw, w_)
+        sel = [i for i in sel if _same_plate(i)]
+        if sel:
+            m_ = np.isin(lab, sel)
+            ys_, xs_ = np.nonzero(m_)
+            LAST_PLATE["bbox"] = (xs_.min() / s, ys_.min() / s, (xs_.max() + 1) / s, (ys_.max() + 1) / s)
+    light = (~dark).astype(np.uint8) * 255
+    if sel:
+        hull = np.zeros(dark.shape, np.uint8)
+        cv2.fillConvexPoly(hull, cv2.convexHull(cv2.findNonZero(np.isin(lab, sel).astype(np.uint8))), 255)
+        hull = cv2.erode(hull, np.ones((7, 7), np.uint8))
+        light = cv2.bitwise_and(light, hull)
+    light = cv2.morphologyEx(light, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    # 1) Projectiemethode (de kaart ligt in de rig vrijwel recht): kolommen/rijen met veel licht = de kaart.
+    #    Vingergrepen en glans zijn kleine lichte vlekjes en halen de drempel niet.
+    lb = light > 0
+    colc = lb.sum(0).astype(np.float32)
+    rowc = lb.sum(1).astype(np.float32)
+    if colc.max() > 0 and rowc.max() > 0:
+        xs = np.where(colc > 0.30 * colc.max())[0]
+        ys = np.where(rowc > 0.45 * rowc.max())[0]
+        if len(xs) > 10:
+            parts = np.split(xs, np.where(np.diff(xs) > 3)[0] + 1)
+            r_ = max(parts, key=len)
+            xa, xb = int(r_[0]), int(r_[-1])
+            # rijen in een donkere illustratie (holo): alleen de linker- en rechterkaartrand zijn licht
+            e = max(3, int(0.04 * (xb - xa)))
+            both = lb[:, xa:xa + e].any(1) & lb[:, xb - e + 1:xb + 1].any(1)
+            ys = np.where((rowc > 0.45 * rowc.max()) | both)[0]
+            if len(ys) > 10:
+                # tweede ronde voor de kolommen: kolommen waar de boven- en onderrand licht zijn
+                parts = np.split(ys, np.where(np.diff(ys) > 3)[0] + 1)
+                r_ = max(parts, key=len)
+                ya, yb = int(r_[0]), int(r_[-1])
+                e = max(3, int(0.04 * (yb - ya)))
+                bothc = lb[ya:ya + e, :].any(0) & lb[yb - e + 1:yb + 1, :].any(0)
+                xs = np.where((colc > 0.30 * colc.max()) | bothc)[0]
+        if len(xs) > 10 and len(ys) > 10:
+            # langste aaneengesloten stuk
+            def run(idx):
+                parts = np.split(idx, np.where(np.diff(idx) > 3)[0] + 1)
+                r = max(parts, key=len)
+                return r[0], r[-1]
+            x0, x1 = run(xs)
+            y0, y1 = run(ys)
+            w, h = float(x1 - x0 + 1), float(y1 - y0 + 1)
+            if h > 0 and abs(w / h - CARD_ASPECT) <= 0.08 and w * h > 0.03 * H * W:
+                box = lb[y0:y1 + 1, x0:x1 + 1]
+                if box.mean() > 0.35:
+                    return ((x0 + x1) / 2 / s, (y0 + y1) / 2 / s, w / s, h / s, 0.0)
+    # 2) Contourmethode
+    cnts, _ = cv2.findContours(light, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    best, best_area = None, 0.0
+    for c in cnts:
+        area = cv2.contourArea(c)
+        if area < 0.03 * H * W or area < best_area:
+            continue
+        (cx, cy), (w, h), ang = cv2.minAreaRect(c)
+        if w > h:
+            w, h, ang = h, w, ang + 90
+        if h <= 0 or abs(w / h - CARD_ASPECT) > 0.10 or area < 0.80 * w * h:
+            continue
+        F = np.zeros(dark.shape, np.uint8)
+        cv2.drawContours(F, [c], -1, 255, -1)
+        ring = cv2.subtract(cv2.dilate(F, np.ones((15, 15), np.uint8)), F) > 0
+        if not ring.any() or dark[ring].mean() < 0.6:   # moet (grotendeels) door de zwarte plaat omringd zijn
+            continue
+        best, best_area = (cx / s, cy / s, w / s, h / s, float(np.deg2rad(ang))), area
+    return best
+
+
 def find_corners(img_full):
+    import config as C
+    LAST_INFO["via"] = "generic"
+    if getattr(C, "DARK_PLATE", False):
+        rect = _dark_plate_rect(img_full)
+        if rect is not None:
+            try:
+                # smalle zoekband: de plaatrand/schaduw vlak naast de kaart mag niet als kaartrand gekozen worden
+                out = _refine_rect(img_full, rect, bands=(0.015, 0.008, 0.005))
+            except (cv2.error, np.linalg.LinAlgError):
+                out = None
+            if out is not None:
+                # verfijning mag niet ver van het (betrouwbare) plaatgat afwijken
+                box = order_corners(cv2.boxPoints(((rect[0], rect[1]), (rect[2], rect[3]), np.rad2deg(rect[4]))).astype(np.float32))
+                if np.abs(order_corners(out[0]) - box).max() > 0.03 * rect[3]:
+                    # misschien perspectief (gekantelde plaat): ruimere verfijning proberen, anders het plaatgat
+                    try:
+                        out2 = _refine_rect(img_full, rect)
+                    except (cv2.error, np.linalg.LinAlgError):
+                        out2 = None
+                    if (out2 is not None and out2[1] >= MIN_CONFIDENCE
+                            and np.abs(order_corners(out2[0]) - box).max() <= 0.06 * rect[3]):
+                        out = out2
+                    else:
+                        out = (box, max(out[1], MIN_CONFIDENCE), out[2])
+            if out is not None and out[1] >= MIN_CONFIDENCE:
+                pts, support, flat = out
+                wpx = (np.linalg.norm(pts[1] - pts[0]) + np.linalg.norm(pts[2] - pts[3])) / 2
+                LAST_INFO.update(confidence=float(support), flatness=float(flat / max(wpx, 1)), via="dark_plate")
+                return pts, support, rect
+        elif LAST_PLATE.get("bbox") is not None:
+            # donkere kaart (full art) op de zwarte plaat: kaart en plaat niet te scheiden op helderheid.
+            # Zoek dan de kaartrechthoek binnen de plaat (de buitenrand van de plaat valt buiten het venster).
+            x0, y0, x1, y1 = LAST_PLATE["bbox"]
+            ix, iy = 0.05 * (x1 - x0), 0.05 * (y1 - y0)
+            X0, Y0 = int(max(0, x0 + ix)), int(max(0, y0 + iy))
+            X1, Y1 = int(min(img_full.shape[1], x1 - ix)), int(min(img_full.shape[0], y1 - iy))
+            if X1 - X0 > 50 and Y1 - Y0 > 50:
+                try:
+                    pts, score, rect, flat = _find_corners_core(img_full[Y0:Y1, X0:X1])
+                except (cv2.error, ValueError, np.linalg.LinAlgError):
+                    pts = None
+                if pts is not None and score >= MIN_CONFIDENCE:
+                    LAST_INFO.update(confidence=float(score), flatness=float(flat), via="plate_crop")
+                    return pts + np.array([X0, Y0], np.float32), score, rect
     img, (ox, oy) = trim_uniform_borders(img_full)
     pts, score, rect, flat = _find_corners_core(img)
     LAST_INFO.update(confidence=float(score), flatness=float(flat))
@@ -288,10 +533,10 @@ def _color_rect(img):
     return (cx / sc, cy / sc, rw / sc, rh / sc, th)
 
 
-def _refine_rect(img, rect):
-    """3 verfijningsrondes (smaller wordende band). Retourneert (hoekpunten, ondersteuning 0..1) of None."""
+def _refine_rect(img, rect, bands=(0.05, 0.025, 0.012, 0.006)):
+    """Verfijningsrondes (smaller wordende band). Retourneert (hoekpunten, ondersteuning 0..1) of None."""
     pts, support, flat = None, 0.0, 0.0
-    for _i, band in enumerate((0.05, 0.025, 0.012, 0.006)):
+    for _i, band in enumerate(bands):
         out = _refine_side_lines(img, rect, band)
         if out is None:
             return None if pts is None else (pts, support, flat)
@@ -433,3 +678,139 @@ def background_is_light(image, corners, v_min=170, s_max=45):
     v = float(np.median(hsv[:, :, 2][outside > 0]))
     s = float(np.median(hsv[:, :, 1][outside > 0]))
     return (v > v_min and s < s_max), (round(v), round(s))
+
+
+def corners_from_prior(image, prior, min_support=0.8):
+    """
+    Zoekt de kaart rond een eerder bekende positie (rig: de kaart ligt steeds vrijwel op dezelfde plek, ook bij
+    een andere kantelhoek). Veel sneller dan de volledige zoektocht. Retourneert (hoekpunten, ondersteuning),
+    of (None, ondersteuning) als het resultaat onbetrouwbaar is.
+    """
+    p = order_corners(prior)
+    top, bot = p[1] - p[0], p[2] - p[3]
+    lef, rig_ = p[3] - p[0], p[2] - p[1]
+    W = (np.linalg.norm(top) + np.linalg.norm(bot)) / 2
+    H = (np.linalg.norm(lef) + np.linalg.norm(rig_)) / 2
+    th = float(np.arctan2(top[1] + bot[1], top[0] + bot[0]))
+    c = p.mean(axis=0)
+    try:
+        out = _refine_rect(image, (float(c[0]), float(c[1]), float(W), float(H), th))
+    except (cv2.error, np.linalg.LinAlgError):
+        return None, 0.0
+    if out is None:
+        return None, 0.0
+    pts, support, _ = out
+    pts = order_corners(pts)
+    w = (np.linalg.norm(pts[1] - pts[0]) + np.linalg.norm(pts[2] - pts[3])) / 2
+    h = (np.linalg.norm(pts[3] - pts[0]) + np.linalg.norm(pts[2] - pts[1])) / 2
+    if support < min_support or h <= 0 or abs(w / h - CARD_ASPECT) > 0.08:
+        return None, float(support)
+    return pts, float(support)
+
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Camera 90 graden gedraaid (kaart ligt liggend in beeld): beelden rechtzetten zodat de kaart staand is.
+# ---------------------------------------------------------------------------------------------------------------
+_ROT = {"cw": cv2.ROTATE_90_CLOCKWISE, "ccw": cv2.ROTATE_90_COUNTERCLOCKWISE, "180": cv2.ROTATE_180}
+
+
+def rotate_frame(img, rot):
+    return cv2.rotate(img, _ROT[rot]) if rot in _ROT else img
+
+
+def detect_rotation(img):
+    """'none' als de zwarte plaat staand in beeld ligt, anders de draairichting uit config
+    (CAMERA_ROTATION_AUTO_DIR). Kijkt naar de omhullende van de grote donkere stukken in het midden."""
+    import config as C
+    s = min(1.0, 640.0 / max(img.shape[:2]))
+    small = cv2.resize(img, None, fx=s, fy=s, interpolation=cv2.INTER_AREA) if s < 1 else img
+    v = cv2.GaussianBlur(cv2.cvtColor(small, cv2.COLOR_BGR2HSV)[..., 2], (0, 0), 1.5)
+    dark = (v < _dark_threshold(v)).astype(np.uint8)
+    H, W = dark.shape
+    n, lab, st, cent = cv2.connectedComponentsWithStats(dark, connectivity=8)
+    sel = []
+    for i in range(1, n):
+        x, y, w_, h_, a = st[i]
+        touch = int(x <= 1) + int(y <= 1) + int(x + w_ >= W - 1) + int(y + h_ >= H - 1)
+        if a >= 0.02 * H * W and 0.2 * W < cent[i][0] < 0.8 * W and 0.15 * H < cent[i][1] < 0.85 * H and touch < 2:
+            sel.append(i)
+    if not sel:
+        return "none"
+    ys, xs = np.nonzero(np.isin(lab, sel))
+    w, h = xs.max() - xs.min(), ys.max() - ys.min()
+    rot = getattr(C, "CAMERA_ROTATION_AUTO_DIR", "ccw")
+    if w <= 1.05 * h:
+        return "none"
+    # controle: vindt de kaartzoeker de kaart wel in de gedraaide stand (en niet in de originele)?
+    if _dark_plate_rect(rotate_frame(img, rot)) is None and _dark_plate_rect(img) is not None:
+        return "none"
+    return rot
+
+
+def camera_rotation_for(img):
+    """Draaiing voor een cameraframe volgens config.CAMERA_ROTATION ('auto', 'none', 'cw', 'ccw', '180')."""
+    import config as C
+    rot = getattr(C, "CAMERA_ROTATION", "auto")
+    return detect_rotation(img) if rot == "auto" else rot
+
+
+
+def find_card_in_window(img, prior, pad=0.12):
+    """Zoek de kaart in een venster rond een bekende positie (bv. de referentieopname): de kaart verschuift bij
+    het kantelen maar blijft in de buurt. Geen achtergrond, kabels of plaatrand in het zoekgebied."""
+    x0, y0 = prior.min(0)
+    x1, y1 = prior.max(0)
+    px, py = pad * (x1 - x0), pad * (y1 - y0)
+    X0, Y0 = int(max(0, x0 - px)), int(max(0, y0 - py))
+    X1, Y1 = int(min(img.shape[1], x1 + px)), int(min(img.shape[0], y1 + py))
+    sub = img[Y0:Y1, X0:X1]
+    try:
+        pts, score, rect, flat = _find_corners_core(sub)
+    except (cv2.error, ValueError, np.linalg.LinAlgError):
+        return None, 0.0
+    if pts is None:
+        return None, 0.0
+    pts = pts + np.array([X0, Y0], np.float32)
+    # de kaartgrootte verandert weinig bij kantelen: te grote afwijking = verkeerde rechthoek
+    def size(p):
+        p = order_corners(p)
+        return np.linalg.norm(p[1] - p[0]), np.linalg.norm(p[3] - p[0])
+    (w0, h0), (w1, h1) = size(prior), size(pts)
+    if not (0.8 < w1 / w0 < 1.15 and 0.8 < h1 / h0 < 1.15):
+        return None, 0.0
+    return pts, float(score)
+
+
+
+def corners_by_homography(ref_img, ref_corners, img, min_inliers=25):
+    """Kaarthoeken in een gekantelde opname via beeldkenmerken (SIFT) binnen de kaart: de kaart is vlak, dus
+    referentie -> opname is een homografie. Werkt ook als de randen van de kaart slecht zichtbaar zijn."""
+    def gray(a):
+        g = cv2.cvtColor(a, cv2.COLOR_BGR2GRAY)
+        return cv2.createCLAHE(2.0, (8, 8)).apply(g)
+    mask = np.zeros(ref_img.shape[:2], np.uint8)
+    cv2.fillConvexPoly(mask, order_corners(ref_corners).astype(np.int32), 255)
+    mask = cv2.erode(mask, np.ones((15, 15), np.uint8))
+    sift = cv2.SIFT_create(nfeatures=4000)
+    k1, d1 = sift.detectAndCompute(gray(ref_img), mask)
+    # zoekgebied in de opname: rond de referentiekaart (ruim, de kaart verschuift bij kantelen)
+    x0, y0 = ref_corners.min(0)
+    x1, y1 = ref_corners.max(0)
+    px, py = 0.25 * (x1 - x0), 0.25 * (y1 - y0)
+    m2 = np.zeros(img.shape[:2], np.uint8)
+    m2[int(max(0, y0 - py)):int(y1 + py), int(max(0, x0 - px)):int(x1 + px)] = 255
+    k2, d2 = sift.detectAndCompute(gray(img), m2)
+    if d1 is None or d2 is None or len(k1) < 10 or len(k2) < 10:
+        return None, 0
+    matches = cv2.BFMatcher(cv2.NORM_L2).knnMatch(d1, d2, k=2)
+    good = [m for m, n in (p for p in matches if len(p) == 2) if m.distance < 0.75 * n.distance]
+    if len(good) < min_inliers:
+        return None, len(good)
+    src = np.float32([k1[m.queryIdx].pt for m in good])
+    dst = np.float32([k2[m.trainIdx].pt for m in good])
+    H, inl = cv2.findHomography(src, dst, cv2.RANSAC, 3.0)
+    if H is None or int(inl.sum()) < min_inliers:
+        return None, 0 if inl is None else int(inl.sum())
+    pts = cv2.perspectiveTransform(order_corners(ref_corners).reshape(-1, 1, 2).astype(np.float32), H).reshape(-1, 2)
+    return pts.astype(np.float32), int(inl.sum())

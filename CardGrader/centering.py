@@ -2,7 +2,7 @@ import cv2
 import numpy as np
 from config import (
     CARD_W, CARD_H,
-    CENTER_SCAN_FRAC, CENTER_INSET, CENTER_PERCENTILE, CENTER_PEAK_FRAC,
+    CENTER_SCAN_FRAC, CENTER_INSET, CENTER_PERCENTILE, CENTER_PEAK_FRAC, CENTER_DEPART_THR,
 )
 
 
@@ -27,6 +27,25 @@ def _edge_profile(strip):
     return np.percentile(g, CENTER_PERCENTILE, axis=0)
 
 
+def _first_departure(strip, start, thr):
+    """Eerste diepte waar de kleur duidelijk afwijkt van de randkleur (= begin van het binnenkader).
+    Robuuster dan 'sterkste rand': een kader met een sterkere rand verderop (titelbalk) wint niet meer.
+    Daarna verfijnd naar de randovergang (gradiëntpiek) vlak ervoor."""
+    ref = np.median(strip[:, start:start + 4], axis=1)
+    dist = np.linalg.norm(strip - ref[:, None, :], axis=2)
+    prof = np.percentile(dist, 40, axis=0)               # in de meeste lijnen afwijkend
+    idx = np.where(prof[start + 4:] > thr)[0]
+    if not len(idx):
+        return None
+    d = start + 4 + int(idx[0])
+    g = np.linalg.norm(strip[:, 4:] - strip[:, :-4], axis=2)
+    gp = np.percentile(g, CENTER_PERCENTILE, axis=0)
+    lo, hi = max(0, d - 8), min(len(gp), d + 3)
+    if hi <= lo:
+        return d
+    return int(lo + np.argmax(gp[lo:hi]) + 2)
+
+
 def detect_print_border(card):
     """
     Meet de breedte van de printrand (kaartrand -> begin van het binnenkader) aan alle 4 zijden.
@@ -47,7 +66,10 @@ def detect_print_border(card):
         "top":    lab[:n, cols].transpose(1, 0, 2),
         "bottom": lab[::-1][:n, cols].transpose(1, 0, 2),
     }
-    res = {k: _first_peak(_edge_profile(s), CENTER_INSET, CENTER_PEAK_FRAC) for k, s in strips.items()}
+    res = {}
+    for k, s in strips.items():
+        v = _first_departure(s, CENTER_INSET, CENTER_DEPART_THR)
+        res[k] = v if v is not None else _first_peak(_edge_profile(s), CENTER_INSET, CENTER_PEAK_FRAC)
     if any(v is None for v in res.values()):
         return None
     return res["left"], res["top"], res["right"], res["bottom"]
