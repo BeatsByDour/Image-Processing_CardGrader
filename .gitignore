@@ -4,6 +4,7 @@ CardGrader/captures
 CardGrader/debug
 CardGrader/reports
 CardGrader/samples
+CardGrader/scans/*
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
