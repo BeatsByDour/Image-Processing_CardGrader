@@ -115,10 +115,37 @@ DENT_MIN_VALID = 0.85      # deuk alleen als het gebied eromheen grotendeels mee
 DISPLAY_MAX = (0, 0)       # (breedte, hoogte) voor vensters; (0, 0) = automatisch van het scherm
 CAMERA_ROTATION = "auto"   # "auto" (liggende plaat -> draaien), "none", "cw", "ccw", "180"
 CAMERA_ROTATION_AUTO_DIR = "ccw"  # richting bij "auto": kaartbovenkant staat rechts in beeld -> "ccw"
-VAR_FILTER = "absridge_range"   # krasfilter (beste uit test): "absridge_range" of "var_ridge"
+VAR_FILTER = "frame_dev"   # krasfilter: "frame_dev" (nieuw, >= VAR_DEV_MIN_FRAMES opnames; anders automatisch "absridge_range")
 VAR_GLINT_MIN = 0.25           # kras moet in minstens een opname zoveel lichter zijn dan zijn omgeving
 CREASE_MIN_SLOPE = 3.0     # kreuk moet in het LED-hellingsbeeld zoveel sterker zijn dan de achtergrond (gedrukte lijnen zijn vlak)
 DENT_MAX_PRINT_EDGE = 2.2   # deuk op een sterke printrand (illustratiekader e.d.) is vals
 LED_GAIN = {"left": 1.0, "right": 1.0, "top": 1.0, "bottom": 1.0}   # per-LED correctie als een LED feller/zwakker is
 LED_LIVE_ON = True     # LED's altijd aan tijdens het live beeld (de kap houdt ander licht buiten)
 VAR_MAX_ASYM_SCRATCH = 0.28  # kras: beide kanten gelijk; hoger = rand van een gedrukte vorm (bol, boog) -> geen kras
+
+# --- nieuwe kras-/deukdetectie over ALLE opnames (kantelingen x LED's) ---
+USE_LED_TILT_FRAMES = True     # LED-opnames bij gekantelde plaat ook gebruiken (meer licht-/kijkhoeken)
+VAR_DEV_MIN_FRAMES = 9         # vanaf zoveel opnames: nieuwe krasfilter 'frame_dev' (anders de oude)
+VAR_DEV_SCORE_THR = 6.0        # krasdrempel (lokale ruis) voor 'frame_dev'
+VAR_DEV_MAX_ASYM = 0.45        # max verschil tussen beide kanten van een kras (hoger = printrand)
+VAR_DEV_MIN_LEN = 36           # px: kortste stukje kras dat als begin telt
+VAR_DEV_MIN_FINAL_LEN = 80     # px (~6.7 mm): kras na het natrekken minstens zo lang (letters/printstukjes vallen weg)
+DENT_BLOB_MIN_FRAMES = 9       # vanaf zoveel opnames: nieuwe deukdetectie (anders de oude LED-hellingmethode)
+DENT_BLOB_SCALES = ((2.5, 8.0), (4.0, 12.0))   # bandfilters (px): plekjes van ~1-4 mm
+DENT_BLOB_TOL = 2              # px uitlijntolerantie
+DENT_BLOB_THR = 16.0           # deukdrempel (eenheden lokale ruis, min. DENT_BLOB_ABS_NOISE); echte deuk ~18-21, print/holo <= ~14
+DENT_BLOB_MAX_SIZE = 90        # px: grotere plekken zijn geen deukje (holo-reflectie)
+DENT_BLOB_MAX_ASPECT = 3.5     # langer/smaller dan dit = lijn (kras/kreuk), geen deuk
+DENT_BLOB_MERGE = 35           # px: plekjes dichter bij elkaar = een deuk
+VAR_DEV_MAX_CHROMA = 9.0       # 'frame_dev': krassen glimmen wit/grijs; gekleurde lijnen (holo-bogen) zijn print
+DENT_SHORT_SCRATCH = 120       # px: een korter 'krasje' dwars door een deuk hoort bij die deuk
+VAR_DEV_PRINT_MIN = 99.0       # (uit) diepe witte krassen zijn in ELKE opname zichtbaar; dit filter gooide ze weg
+VAR_DEV_PRINT_RATIO = 2.2      # ... en overal ongeveer even licht (max/min <= dit) = gedrukte lijn, geen kras
+AMBIENT_MIN_LED_CONTRAST = 0.24   # LED links/rechts en boven/onder moeten minstens zo veel verschil geven (anders: te veel omgevingslicht)
+CREASE_MIN_DEV = 2.2           # kreuk (met alle opnames): mediaan krasfilter-score langs de lijn (echte vouw ~3.2, printboog ~1.3)
+VAR_DEV_MAX_ASYM_LONG = 0.45   # ... maar een lange kras (>= VAR_DEV_LONG_LEN) mag deels langs print lopen
+VAR_DEV_LONG_LEN = 200         # px
+VAR_DEV_ABS_NOISE = 0.04       # ondergrens ruisschaal per opname (log-eenheden) voor 'frame_dev'
+VAR_DEV_Z_FLOOR = 1.3           # ondergrens ruis in de eindscore ("frame_dev"; holo-kaart ~1.8-2.5, matte kaart lager)
+DENT_BLOB_ABS_NOISE = 0.05     # ondergrens ruis (log-eenheden) voor de deukscore: matte kaarten niet opblazen
+DETAIL_WARN = 1.2              # scherpte-index (fijn detail) waaronder gewaarschuwd wordt; scherpe Aurora-scans ~1.55

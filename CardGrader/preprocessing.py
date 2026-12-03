@@ -339,10 +339,28 @@ def _dark_threshold(v):
     H, W = v.shape
     c = v[int(0.15 * H):int(0.85 * H), int(0.25 * W):int(0.75 * W)]
     p10 = float(np.percentile(c, 10))
-    return float(np.clip(2.2 * p10 + 15, 28, C.DARK_V_MAX))
+    return float(np.clip(2.2 * p10 + 15, 28, _DARK_CAP[0] or C.DARK_V_MAX))
+
+
+_DARK_CAP = [None]      # tijdelijke hogere bovengrens bij een fel verlichte (glanzende) plaat
 
 
 def _dark_plate_rect(img):
+    r = _dark_plate_rect_once(img)
+    if r is None:
+        # plaat glanst (kap open / fel omgevingslicht): plaat is dan grijs i.p.v. zwart -> hogere drempels proberen
+        for cap in (95, 120, 145):
+            _DARK_CAP[0] = cap
+            try:
+                r = _dark_plate_rect_once(img)
+            finally:
+                _DARK_CAP[0] = None
+            if r is not None:
+                break
+    return r
+
+
+def _dark_plate_rect_once(img):
     """
     Rig: de kaart ligt op een zwarte plaat. Zoek een licht, rechthoekig vlak met kaartverhouding dat rondom
     door donker (de plaat) omgeven is. Donkere delen IN de kaart (holo, zwarte illustratie) tellen mee zolang

@@ -9,7 +9,7 @@ import config as C
 import preprocessing as P
 from alignment import align_to_reference
 from centering import compute_centering, draw_centering
-from dents import detect_dents
+from dents import detect_dents, detect_dents_blob
 from edges import detect_white_edges, detect_white_edges_multi, draw_white_edges
 from report import build_report, build_summary_image, save_report
 from scratches import detect_scratches_stack, detect_scratches_variation, detect_creases, draw_scratches, _axis as _scr_axis
@@ -71,6 +71,24 @@ def _dent_view(card, led_cards, dents):
     for d in dents or []:
         cv2.drawContours(out, [d["contour"]], -1, (255, 255, 0), 2)
     cv2.putText(out, "helling L/R (grijs = vlak)", (10, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 1, cv2.LINE_AA)
+    return out
+
+
+def _dent_blob_view(card, Z, dents):
+    """Deukbeeld (nieuw): licht = plekje dat onder sommige licht-/kanteljhoeken anders oplicht dan de print
+    (eenheden lokale ruis, vol wit = 1.5x de deukdrempel), over een gedimde kaart. Deuken in cyaan omcirkeld."""
+    thr = C.DENT_BLOB_THR
+    heat = _heat(np.clip(Z, 0, None), thr * 1.5)
+    base = cv2.cvtColor(cv2.cvtColor(card, cv2.COLOR_BGR2GRAY), cv2.COLOR_GRAY2BGR)
+    a = np.clip(Z / thr, 0, 1)[..., None] * 0.85
+    out = (base * (0.35 * (1 - a)) + heat * (a + 0.15)).clip(0, 255).astype(np.uint8)
+    for d in dents or []:
+        x, y = int(d["center"][0]), int(d["center"][1])
+        r = int(max(18, d["long_side"] * 0.7))
+        cv2.circle(out, (x, y), r, (255, 255, 0), 2)
+        cv2.putText(out, f"deuk {d.get('score', 0):.0f}", (x + r + 4, y), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 0), 1, cv2.LINE_AA)
+    cv2.putText(out, "deukfilter: plekjes die per hoek anders oplichten dan de print", (10, 22),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 1, cv2.LINE_AA)
     return out
 
 
@@ -169,6 +187,15 @@ def analyze_scan(scan_dir, out_prefix=None, verbose=True):
     if light_bg:
         warnings.append("lichte achtergrond: witte-randscore onbetrouwbaar")
 
+    # fijne-detailcontrole: verhouding hoogfrequent (halftoonraster, fijne krasjes) / middenfrequent detail.
+    # Daalt sterk bij onscherpte of camera-ruisonderdrukking (bv. andere CAM_FOCUS/CAM_EXPOSURE).
+    _g = cv2.cvtColor(card_ref, cv2.COLOR_BGR2GRAY).astype(np.float32)[60:-60, 40:-40]
+    detail = float(np.abs(_g - cv2.GaussianBlur(_g, (0, 0), 0.8)).mean() /
+                   (np.abs(cv2.GaussianBlur(_g, (0, 0), 1.6) - cv2.GaussianBlur(_g, (0, 0), 3.2)).mean() + 1e-6))
+    if detail < getattr(C, "DETAIL_WARN", 1.2):
+        warnings.append(f"weinig fijn detail (scherpte-index {detail:.2f}, goed is ~1.5): kleine krasjes/deukjes "
+                        "zijn dan onzichtbaar; controleer focus en belichting (CAM_FOCUS/CAM_EXPOSURE)")
+
     centering = compute_centering(card_ref)
     white_mask, white_per_side, white_boxes = detect_white_edges(card_ref)
     log("  Centrering:", centering)
@@ -177,11 +204,12 @@ def analyze_scan(scan_dir, out_prefix=None, verbose=True):
     # ---------- overige opnames warpen en uitlijnen ----------
     solved = {0.0: corners_ref}
     stack, led_cards, used_tilts, used_leds = [card_ref], {}, [0.0], []
+    tilt_leds = []
     others = [e for e in frames if e is not ref]
     others.sort(key=lambda e: (abs(e.get("tilt", 0.0)), e["kind"] != "tilt"))   # eerst kanteling, van klein naar groot
     for e in others:
-        if e["kind"] == "led" and abs(e.get("tilt", 0.0)) > 1e-6:
-            continue            # LED bij kanteling: (nog) niet gebruikt in de analyse -> niet uitlijnen (tijdwinst)
+        if e["kind"] == "led" and abs(e.get("tilt", 0.0)) > 1e-6 and not getattr(C, "USE_LED_TILT_FRAMES", False):
+            continue            # LED bij kanteling niet gebruiken -> niet uitlijnen (tijdwinst)
         path = os.path.join(scan_dir, e["file"])
         img = cv2.imread(path)
         if img is not None and rot != "none":
@@ -208,6 +236,13 @@ def analyze_scan(scan_dir, out_prefix=None, verbose=True):
         card = P.warp_card(img, corners)
         card, info = align_to_reference(card_ref, card)
         if not info["ok"]:
+            # plaat/kaart staat na het kantelen niet meer exact op dezelfde plek: opnieuw zoeken met beeldkenmerken
+            c2, _ = P.corners_by_homography(ref_img, corners_ref, img)
+            if c2 is not None:
+                card2, info2 = align_to_reference(card_ref, P.warp_card(img, c2))
+                if info2["ok"]:
+                    card, info = card2, info2
+        if not info["ok"]:
             warnings.append(f"uitlijning mislukt voor {e['file']} (verschuiving {info['dx']:.1f},{info['dy']:.1f} px, "
                             f"cc={info['cc']:.2f}); overgeslagen")
             continue
@@ -215,7 +250,7 @@ def analyze_scan(scan_dir, out_prefix=None, verbose=True):
             stack.append(card)
             used_tilts.append(float(e["tilt"]))
         elif abs(e.get("tilt", 0.0)) > 1e-6:
-            continue                            # LED bij een kanteling: verlaagt de krasscore (holo varieert te sterk)
+            tilt_leds.append(card)              # LED bij een kanteling: extra licht-/kijkhoek voor krassen en deuken
         else:
             led_cards[e["led"]] = card
 
@@ -242,14 +277,35 @@ def analyze_scan(scan_dir, out_prefix=None, verbose=True):
             led_cards.pop(a)
             led_cards.pop(b)
     used_leds = list(led_cards)
+    # te veel omgevingslicht (kap open/lamp aan): de LED's maken dan weinig verschil -> krassen/deuken onbetrouwbaar
+    contr = []
+    for a, b in (("left", "right"), ("top", "bottom")):
+        if a in led_cards and b in led_cards:
+            A_, B_ = _lum(led_cards[a]), _lum(led_cards[b])
+            contr.append(float(np.abs(A_ - B_).mean() / ((A_.mean() + B_.mean()) / 2 + 1e-6)))
+    ambient = bool(contr) and float(np.mean(contr)) < getattr(C, "AMBIENT_MIN_LED_CONTRAST", 0.24)
+    if ambient:
+        warnings.append(f"veel omgevingslicht (LED-contrast {np.mean(contr):.2f}): kap sluiten/lamp uit en opnieuw "
+                        "scannen; krassen/deuken minder betrouwbaar")
     if C.SCRATCH_USE_LED_FRAMES:
         stack.extend(led_cards.values())
 
+    # alle uitgelijnde opnames samen (referentie, kantelingen, LED's, LED's bij kanteling)
+    full = list(stack) + ([] if C.SCRATCH_USE_LED_FRAMES else list(led_cards.values())) + tilt_leds
+
     # ---------- krassen (meerhoeken) ----------
     scratches, smask, sinfo, scratches_skipped = [], None, None, True
+    sinfo_full = None
     if len(stack) >= 3:
         if getattr(C, "SCRATCH_METHOD", "variation") == "variation":
-            scratches, smask, sinfo = detect_scratches_variation(stack)
+            use = full if len(full) >= getattr(C, "VAR_DEV_MIN_FRAMES", 9) else stack
+            scratches, smask, sinfo = detect_scratches_variation(use)
+            if use is not stack and len(stack) >= 3:
+                # kreuken: de vertrouwde lijnzoeker op de basisopnames (ref + kantelingen + LED's) blijft het best
+                _, _, sinfo_crease = detect_scratches_variation(stack)
+                sinfo_full = sinfo
+                sinfo = dict(sinfo, score=sinfo_crease["score"], crease_score=sinfo_crease["crease_score"],
+                             median=sinfo_crease["median"])
         else:
             scratches, smask, sinfo = detect_scratches_stack(stack)
         scratches_skipped = False
@@ -258,9 +314,11 @@ def analyze_scan(scan_dir, out_prefix=None, verbose=True):
         warnings.append(f"te weinig opnames voor krasdetectie ({len(stack)}; minimaal 3)")
 
     # ---------- deuken ----------
-    dents, dscore = None, None
+    dents, dscore, dent_mode = None, None, "slope"
     has_pair = ("left" in led_cards and "right" in led_cards) or ("top" in led_cards and "bottom" in led_cards)
-    if has_pair:
+    if len(full) >= getattr(C, "DENT_BLOB_MIN_FRAMES", 9):
+        dent_mode = "blob"          # uitgevoerd na de kreuken (die mogen geen deuk worden)
+    elif has_pair:
         dents, dscore = detect_dents(led_cards)
         log(f"  Deuken/kreuken: {len(dents)}")
     else:
@@ -271,7 +329,21 @@ def analyze_scan(scan_dir, out_prefix=None, verbose=True):
     if sinfo is not None and "crease_score" in sinfo:
         creases = detect_creases(sinfo)
         pairs = [(x, y) for x, y in (("left", "right"), ("top", "bottom")) if x in led_cards and y in led_cards]
-        if pairs and creases:
+        if sinfo_full is not None and creases:
+            # alle opnames beschikbaar: een echte vouw verandert langs haar hele lengte per licht-/kanteljhoek
+            # (sterk in de nieuwe krasfilter); een gedrukte boog/rand niet. Betrouwbaarder dan de LED-helling
+            # (die is in donkere holo-vlakken niet meetbaar).
+            z = sinfo_full["score"]
+            hh, ww = z.shape
+            kept = []
+            for k in creases:
+                p = k["path"].astype(int)
+                on = np.max([z[np.clip(p[:, 1] + o, 0, hh - 1), np.clip(p[:, 0], 0, ww - 1)] for o in range(-3, 4)], 0)
+                k["dev_score"] = float(np.median(on))
+                if k["dev_score"] >= C.CREASE_MIN_DEV:
+                    kept.append(k)
+            creases = kept
+        elif pairs and creases:
             # een vouw kantelt het oppervlak: in minstens een LED-hellingsbeeld (L/R of B/O) moet de lijn duidelijk
             # sterker zijn dan de achtergrond. Gedrukte lijnen (balken, kaders) zijn vlak -> weg.
             maps = []
@@ -297,6 +369,24 @@ def analyze_scan(scan_dir, out_prefix=None, verbose=True):
                     kept.append(k)
             creases = kept
         log(f"  Kreuken: {len(creases)}")
+    if dent_mode == "blob":
+        lm = np.zeros(card_ref.shape[:2], np.uint8)
+        short = [c for c in scratches if max(cv2.minAreaRect(c)[1]) < C.DENT_SHORT_SCRATCH]
+        long_ = [c for c in scratches if max(cv2.minAreaRect(c)[1]) >= C.DENT_SHORT_SCRATCH]
+        if long_:
+            cv2.drawContours(lm, long_, -1, 255, -1)
+        for k in creases:
+            cv2.polylines(lm, [k["path"].astype(np.int32).reshape(-1, 1, 2)], False, 255, 9)
+        dents, dscore = detect_dents_blob(full, lm)
+        # een kort 'krasje' dwars door een deuk is de rand van die deuk, geen aparte kras
+        drop = set()
+        for i, c in enumerate(short):
+            m = cv2.dilate(cv2.drawContours(np.zeros(card_ref.shape[:2], np.uint8), [c], -1, 255, -1), np.ones((15, 15), np.uint8))
+            if any(m[int(d["center"][1]), int(d["center"][0])] for d in dents):
+                drop.add(i)
+        if drop:
+            scratches = long_ + [c for i, c in enumerate(short) if i not in drop]
+        log(f"  Deuken ({len(full)} opnames): {len(dents)}")
     if dents is not None:
         # kreuken komen uit de lijnzoeker; deukjes OP een kreuk zijn die kreuk
         cz = np.zeros(card_ref.shape[:2], np.uint8)
@@ -333,7 +423,7 @@ def analyze_scan(scan_dir, out_prefix=None, verbose=True):
     all_dents = (dents or []) + creases if (dents is not None or creases) else None
 
     # ---------- rapport + beelden ----------
-    scan_info = {"frames_total": len(frames), "frames_used": len(stack) + (0 if C.SCRATCH_USE_LED_FRAMES else len(led_cards)),
+    scan_info = {"frames_total": len(frames), "frames_used": len(full), "detail_index": round(detail, 2),
                  "tilts": sorted(used_tilts), "leds": used_leds, "warnings": warnings}
     report = build_report(centering, white_per_side, scratches, scratches_skipped=scratches_skipped,
                           dents=all_dents, scan_info=scan_info)
@@ -351,7 +441,10 @@ def analyze_scan(scan_dir, out_prefix=None, verbose=True):
     if sinfo is not None:
         cv2.imwrite(f"debug/{prefix}_scratch_score.png", _scratch_view(sinfo, scratches, creases))
     if dscore is not None:
-        cv2.imwrite(f"debug/{prefix}_dent_score.png", _dent_view(card_ref, led_cards, dents))
+        if dent_mode == "blob":
+            cv2.imwrite(f"debug/{prefix}_dent_score.png", _dent_blob_view(card_ref, dscore, dents))
+        else:
+            cv2.imwrite(f"debug/{prefix}_dent_score.png", _dent_view(card_ref, led_cards, dents))
 
     for w in warnings:
         log("  !", w)

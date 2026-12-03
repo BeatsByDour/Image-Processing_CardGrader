@@ -213,3 +213,100 @@ def _merge_collinear(defects, link=DENT_LINK_DIST, tol=DENT_LINE_TOL, min_parts=
                     "kind": "kreuk", "parts": len(parts)})
         rest = [r for k, r in enumerate(rest) if k not in idx]
     return out + rest
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Nieuwe deukdetectie ("blob"): werkt met ALLE uitgelijnde opnames (kantelingen x LED's, >= DENT_BLOB_MIN_FRAMES).
+# Een deuk(je) is een klein, compact plekje waar het oppervlak anders staat: onder sommige licht-/kanteljhoeken
+# licht het op of wordt het donker, terwijl de print (sterretjes, bol, tekst) in elke opname op dezelfde plek staat.
+# Per opname een bandfilter (verschil van twee Gaussians: plekjes van ~1-4 mm) op het log-beeld, dan het verschil
+# met de MEDIAAN over alle opnames (print valt weg; DENT_BLOB_TOL px uitlijntolerantie), geschaald op de ruis van
+# elke opname, max over opnames en schalen, en tot slot gedeeld door de lokale ruis (holo-vlakken zijn onrustiger).
+# Lijnvormige plekken (krassen/kreuken) en plekken die op een kras/kreuk liggen worden geen deuk.
+# Werkt ook op glanzende/holo kaarten: er wordt niets aangenomen over hoe het licht weerkaatst.
+# ---------------------------------------------------------------------------------------------------------------
+def _log_norm(cards):
+    g = np.stack([cv2.cvtColor(c, cv2.COLOR_BGR2GRAY).astype(np.float32) for c in cards])
+    g = g / (cv2.GaussianBlur(g.mean(0), (0, 0), 15) + 5)[None]
+    return np.log(np.maximum(g, 0.02))
+
+
+def _blob_deviation(g, s1, s2, tol):
+    B = np.stack([cv2.GaussianBlur(x, (0, 0), s1) - cv2.GaussianBlur(x, (0, 0), s2) for x in g])
+    F = len(B)
+    med = np.partition(B, F // 2, axis=0)[F // 2] if F % 2 else np.median(B, 0)
+    se = np.ones((2 * tol + 1, 2 * tol + 1), np.uint8)
+    lo, hi = cv2.erode(med, se), cv2.dilate(med, se)
+    D = np.abs(B - np.clip(B, lo[None], hi[None]))      # log-eenheden (0.1 = ~10% helderheidsverschil)
+    return D.max(0)
+
+
+def _local_z(M, valid, sig, floor=0.0):
+    vals = M[valid]
+    med = float(np.median(vals))
+    mad = max(float(np.median(np.abs(vals - med))) * 1.4826, floor) + 1e-6
+    dev = np.where(valid, np.minimum(np.abs(M - med), 2.5 * mad), 0).astype(np.float32)
+    wg = cv2.GaussianBlur(valid.astype(np.float32), (0, 0), sig) + 1e-3
+    loc = cv2.GaussianBlur(dev, (0, 0), sig) / wg * 1.25
+    return ((M - med) / np.maximum(loc, mad)).astype(np.float32)
+
+
+def blob_score(cards):
+    """Deukscore-beeld (eenheden lokale ruis) uit >= DENT_BLOB_MIN_FRAMES uitgelijnde opnames."""
+    import config as C
+    g = _log_norm(cards)
+    h, w = g.shape[1:]
+    m = int(DENT_EDGE_MARGIN * 0.55 * min(h, w))
+    valid = np.zeros((h, w), bool)
+    valid[m:h - m, m:w - m] = True
+    Z = np.max([_local_z(_blob_deviation(g, s1, s2, C.DENT_BLOB_TOL), valid, DENT_NOISE_SIGMA, C.DENT_BLOB_ABS_NOISE)
+                for s1, s2 in C.DENT_BLOB_SCALES], 0)
+    Z[~valid] = 0
+    return Z
+
+
+def detect_dents_blob(cards, line_mask=None):
+    """cards: lijst uitgelijnde BGR-kaartbeelden (alle opnames). line_mask: krassen+kreuken (255) die geen deuk zijn.
+    Retourneert (deuken, scorebeeld)."""
+    import config as C
+    Z = blob_score(cards)
+    seed = Z > C.DENT_BLOB_THR
+    grow = (Z > C.DENT_BLOB_THR * 0.5).astype(np.uint8)
+    n, lab, st, cen = cv2.connectedComponentsWithStats(grow, connectivity=8)
+    keep = np.zeros(n, bool)
+    keep[np.unique(lab[seed])] = True
+    keep[0] = False
+    excl = None
+    if line_mask is not None and line_mask.any():
+        excl = cv2.dilate((line_mask > 0).astype(np.uint8), np.ones((15, 15), np.uint8)) > 0
+    out = []
+    for i in np.nonzero(keep)[0]:
+        comp = (lab == i)
+        ys, xs = np.nonzero(comp & seed)
+        if excl is not None and excl[ys, xs].mean() > 0.3:
+            continue                                # ligt op een kras/kreuk
+        cm = comp.astype(np.uint8) * 255
+        cs, _ = cv2.findContours(cm, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        c = max(cs, key=cv2.contourArea)
+        (_, _), (a, b), _ = cv2.minAreaRect(c)
+        lo, sh = max(a, b), max(min(a, b), 1.0)
+        if lo > C.DENT_BLOB_MAX_SIZE or lo / sh > C.DENT_BLOB_MAX_ASPECT:
+            continue                                # te groot of lijnvormig: geen deukje
+        area = float(max(cv2.contourArea(c), comp.sum()))
+        out.append({"contour": c, "area_px": area, "area_mm2": area / (PX_PER_MM ** 2),
+                    "center": (float(cen[i][0]), float(cen[i][1])), "long_side": float(lo), "kind": "deuk",
+                    "score": float(Z[comp].max())})
+    # lobben van hetzelfde deukje (licht + donker deel) samenvoegen
+    out.sort(key=lambda d: -d["score"])
+    merged = []
+    for d in out:
+        for k in merged:
+            if np.hypot(d["center"][0] - k["center"][0], d["center"][1] - k["center"][1]) <= C.DENT_BLOB_MERGE:
+                pts = np.vstack([k["contour"], d["contour"]])
+                k["contour"] = cv2.convexHull(pts)
+                k["area_px"] += d["area_px"]
+                k["area_mm2"] = k["area_px"] / (PX_PER_MM ** 2)
+                break
+        else:
+            merged.append(d)
+    return merged, Z
