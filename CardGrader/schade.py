@@ -1,213 +1,33 @@
+"""
+Schade die per licht-/kanteljhoek anders oplicht dan de print: krassen, kreuken (vouwen) en deukjes.
+Werkt met alle uitgelijnde opnames van een scan (referentie, kantelingen, LED's, LED's bij kanteling).
+"""
 import cv2
-import config as C
 import numpy as np
+
+
+import config as C
 from config import (
-    VAR_RIDGE_SIGMA, VAR_LINE_LEN, VAR_SCORE_THR, VAR_MIN_LEN, VAR_MIN_ASPECT, VAR_NOISE_SIGMA, VAR_EDGE_MARGIN, VAR_JOIN_GAP, VAR_MAX_CHROMA, VAR_TRACE_FRAC, VAR_MAX_ASYM, VAR_GLINT_MIN, CREASE_MIN_FRAC, CREASE_MIN_RIDGE, CREASE_MIN_SPAN, PX_PER_MM,
-    SCRATCH_MIN_AREA, SCRATCH_MAX_AREA, SCRATCH_MIN_ASPECT,
-    SCRATCH_DOG_SIGMA1, SCRATCH_DOG_SIGMA2,
-    SCRATCH_OTSU_SCALE, SCRATCH_EDGE_MARGIN,
-    STACK_DOG_SIGMA, STACK_REF_QUANTILE, STACK_NOISE_SIGMA, STACK_SCORE_THR,
-    STACK_SEED_FACTOR, STACK_LINE_LEN, STACK_ALIGN_TOL, STACK_SOFT_EDGE, STACK_SOFT_EDGE_GRAD, STACK_MIN_LEN, STACK_EDGE_DILATE, STACK_EDGE_GRAD,
+    CREASE_MIN_FRAC,
+    CREASE_MIN_RIDGE,
+    CREASE_MIN_SPAN,
+    DENT_EDGE_MARGIN,
+    DENT_NOISE_SIGMA,
+    PX_PER_MM,
+    STACK_SEED_FACTOR,
+    VAR_EDGE_MARGIN,
+    VAR_GLINT_MIN,
+    VAR_JOIN_GAP,
+    VAR_LINE_LEN,
+    VAR_MAX_ASYM,
+    VAR_MAX_CHROMA,
+    VAR_MIN_ASPECT,
+    VAR_MIN_LEN,
+    VAR_NOISE_SIGMA,
+    VAR_RIDGE_SIGMA,
+    VAR_SCORE_THR,
+    VAR_TRACE_FRAC,
 )
-
-
-def _shape_ok(c):
-    area = cv2.contourArea(c)
-    if not (SCRATCH_MIN_AREA <= area <= SCRATCH_MAX_AREA):
-        return False
-    x, y, w, h = cv2.boundingRect(c)
-    aspect = max(w, h) / max(min(w, h), 1)
-    return aspect >= SCRATCH_MIN_ASPECT
-
-
-def _ignore_border(mask, margin=SCRATCH_EDGE_MARGIN):
-    h, w = mask.shape
-    m = int(min(w, h) * margin)
-    mask[:m, :] = 0; mask[-m:, :] = 0
-    mask[:, :m] = 0; mask[:, -m:] = 0
-    return mask
-
-
-def _scratch_mask(gray):
-    """Bouwt een binair masker van krasachtige structuren via DoG + Otsu."""
-    b1 = cv2.GaussianBlur(gray, (0, 0), SCRATCH_DOG_SIGMA1)
-    b2 = cv2.GaussianBlur(gray, (0, 0), SCRATCH_DOG_SIGMA2)
-    dog = cv2.absdiff(b1, b2)
-
-    # Otsu-drempel, geschaald voor extra gevoeligheid
-    otsu_val, _ = cv2.threshold(dog, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    thr = int(otsu_val * SCRATCH_OTSU_SCALE)
-    _, th = cv2.threshold(dog, thr, 255, cv2.THRESH_BINARY)
-    th = _ignore_border(th)
-    return th
-
-
-def detect_scratches_single(glare_image):
-    """Basis: krassen op één strijklichtfoto."""
-    gray = cv2.cvtColor(glare_image, cv2.COLOR_BGR2GRAY)
-    mask = _scratch_mask(gray)
-    contours, _ = cv2.findContours(mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
-    scratches = [c for c in contours if _shape_ok(c)]
-    return scratches, mask
-
-
-def detect_scratches_dual(glare_a, glare_b, match_dist=6):
-    """
-    Dual-glare: krassen moeten in BEIDE opnames op ongeveer dezelfde
-    locatie liggen. Filtert reflecties weg die enkel in één opname zitten.
-    """
-    gray_a = cv2.cvtColor(glare_a, cv2.COLOR_BGR2GRAY)
-    gray_b = cv2.cvtColor(glare_b, cv2.COLOR_BGR2GRAY)
-
-    mask_a = _scratch_mask(gray_a)
-    mask_b = _scratch_mask(gray_b)
-
-    # Dilateer mask_b licht zodat kleine uitlijningsfouten getolereerd worden
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE,
-                                       (2 * match_dist + 1, 2 * match_dist + 1))
-    mask_b_dil = cv2.dilate(mask_b, kernel)
-
-    # Alleen krassen die in A én in de buurt in B voorkomen
-    mask_dual = cv2.bitwise_and(mask_a, mask_b_dil)
-
-    contours, _ = cv2.findContours(mask_dual, cv2.RETR_LIST,
-                                   cv2.CHAIN_APPROX_SIMPLE)
-    scratches = [c for c in contours if _shape_ok(c)]
-    return scratches, mask_dual
-
-
-def draw_scratches(base_image, scratches, mask=None):
-    """Rode contour om elke kras, optioneel masker als achtergrond."""
-    out = base_image.copy()
-    if mask is not None:
-        overlay = out.copy()
-        overlay[mask > 0] = (0, 0, 255)
-        out = cv2.addWeighted(overlay, 0.35, out, 0.65, 0)
-    cv2.drawContours(out, scratches, -1, (0, 0, 255), 2)
-    return out
-
-
-# ============================================================================================
-# Meerhoeken-detectie (rig): krassen zijn hoek-/lichtafhankelijk, de print is dat niet
-# ============================================================================================
-def _flat_field(gray):
-    """Gladde belichtingsverloop eruit delen: lokale contrast blijft, helderheidsverschillen tussen opnames niet."""
-    return gray / (cv2.GaussianBlur(gray, (0, 0), 25) + 0.05)
-
-
-def _thin_line_response(ff):
-    s1, s2 = STACK_DOG_SIGMA
-    return cv2.GaussianBlur(ff, (0, 0), s1) - cv2.GaussianBlur(ff, (0, 0), s2)
-
-
-def _line_integrate(R, valid, length=STACK_LINE_LEN, n_orient=16):
-    """Gemiddelde van R langs lijnstukjes in n_orient richtingen (max): lijnen steken boven ruis uit."""
-    Rv = R * valid
-    wv = valid.astype(np.float32)
-    best = np.zeros_like(R)
-    for k in range(n_orient):
-        th = np.pi * k / n_orient
-        ker = np.zeros((length, length), np.float32)
-        c = length // 2
-        cv2.line(ker, (int(round(c - c * np.cos(th))), int(round(c - c * np.sin(th)))),
-                 (int(round(c + c * np.cos(th))), int(round(c + c * np.sin(th)))), 1.0, 1)
-        a = cv2.filter2D(Rv, -1, ker)
-        b = cv2.filter2D(wv, -1, ker) + 1e-3
-        best = np.maximum(best, a / b)
-    return best * (cv2.GaussianBlur(wv, (0, 0), 2.0) > 0.9)
-
-
-def stack_residual(cards):
-    """
-    Per pixel hoe sterk een dunne lijn in SOMMIGE opnames afwijkt van de referentie over alle opnames.
-    Vaste print (tekst, kader) staat in alle opnames even sterk -> residu ~ 0. Een kras die alleen onder
-    bepaalde hoek of lichtrichting oplicht -> groot residu. Retourneert (R, medianbeeld, verzadigd-masker).
-    """
-    grays = [cv2.cvtColor(c, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0 for c in cards]
-    ffs = [_flat_field(g) for g in grays]
-    D = np.stack([_thin_line_response(f) for f in ffs])
-    q = STACK_REF_QUANTILE
-    # Tolerantie voor uitlijnfouten: de referentie wordt uit lokaal gedilateerde (lo) / geërodeerde (hi) responsen
-    # gehaald, zodat een vaste printrand die 1-2 px verschuift niet als kras telt.
-    t = STACK_ALIGN_TOL
-    kt = np.ones((2 * t + 1, 2 * t + 1), np.uint8)
-    Dmax = np.stack([cv2.dilate(d, kt) for d in D]) if t > 0 else D
-    Dmin = np.stack([cv2.erode(d, kt) for d in D]) if t > 0 else D
-    lo = np.quantile(Dmax, q, axis=0)
-    hi = np.quantile(Dmin, 1.0 - q, axis=0)
-    R = np.maximum((D - lo).max(axis=0), (hi - D).max(axis=0))
-    sat = (np.max(np.stack(grays), axis=0) > 0.97).astype(np.uint8)
-    sat = cv2.dilate(sat, np.ones((5, 5), np.uint8)) > 0
-    return R, np.median(np.stack(ffs), axis=0), sat
-
-
-def detect_scratches_stack(cards):
-    """
-    cards: lijst UITGELIJNDE genormaliseerde BGR-kaartbeelden onder verschillende kantelhoek en/of LED.
-    Retourneert (krassen als contouren, masker, info). Minimaal 3 beelden nodig.
-    """
-    if len(cards) < 3:
-        raise ValueError("Meerhoeken-krasdetectie heeft minstens 3 opnames nodig")
-    h, w = cards[0].shape[:2]
-    R, med_ff, sat = stack_residual(cards)
-
-    # 1. Vaste printranden negeren: kleine uitlijnrest geeft daar nepresidu
-    g = cv2.GaussianBlur(med_ff, (0, 0), 1.0)
-    grad = cv2.magnitude(cv2.Sobel(g, cv2.CV_32F, 1, 0, ksize=3) / 8.0, cv2.Sobel(g, cv2.CV_32F, 0, 1, ksize=3) / 8.0)
-    k = 2 * STACK_EDGE_DILATE + 1
-    edge = cv2.dilate((grad > STACK_EDGE_GRAD).astype(np.uint8), np.ones((k, k), np.uint8)) > 0
-
-    if STACK_SOFT_EDGE:
-        # zachte onderdrukking: sterke printranden (uitlijnrest) wegen weinig, matige lijnen (kreuken/krassen
-        # die in elke opname een beetje zichtbaar zijn) blijven meetellen
-        R = R / (1.0 + (grad / STACK_SOFT_EDGE_GRAD) ** 2)
-        invalid = sat.copy()
-    else:
-        invalid = sat | edge
-    m = int(min(w, h) * SCRATCH_EDGE_MARGIN)
-    invalid[:m, :] = invalid[-m:, :] = True
-    invalid[:, :m] = invalid[:, -m:] = True
-    R = R.copy()
-    R[invalid] = 0
-    R = _line_integrate(R, ~invalid)
-
-    # 2. Lokale ruis: holo-vlakken / drukke gebieden hebben veel residu -> hogere drempel; schone vlakken lage
-    valid_vals = R[~invalid]
-    gmed = float(np.median(valid_vals)) if valid_vals.size else 1e-6
-    clip = float(np.percentile(valid_vals, 95)) if valid_vals.size else 1.0
-    # Lokale mediaan (robuust: een kras beslaat weinig oppervlak en trekt de schatting niet omhoog)
-    Rf = np.where(invalid, gmed, np.minimum(R, clip)).astype(np.float32)
-    f = 4
-    small = cv2.resize(Rf, (w // f, h // f), interpolation=cv2.INTER_AREA)
-    q8 = np.clip(small / max(clip, 1e-9) * 255.0, 0, 255).astype(np.uint8)
-    ks = 2 * int(STACK_NOISE_SIGMA * 2.5 / f) + 1
-    med = cv2.medianBlur(q8, ks).astype(np.float32) / 255.0 * clip
-    noise = cv2.resize(med, (w, h), interpolation=cv2.INTER_LINEAR)
-    score = R / np.maximum(noise, gmed)
-
-    # 3. Hysterese: zaadpunten (sterk) laten aangrenzende zwakkere punten meedoen
-    grow = (score > STACK_SCORE_THR).astype(np.uint8)
-    seed = score > STACK_SCORE_THR * STACK_SEED_FACTOR
-    n, lab = cv2.connectedComponents(grow, connectivity=8)
-    keep = np.zeros(n, bool)
-    keep[np.unique(lab[seed])] = True
-    keep[0] = False
-    mask = (keep[lab]).astype(np.uint8) * 255
-    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
-
-    # 4. Vorm: lang en dun
-    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    scratches = []
-    for c in contours:
-        if len(c) < 5 and cv2.contourArea(c) < SCRATCH_MIN_AREA:
-            continue
-        (_, _), (rw, rh), _ = cv2.minAreaRect(c)
-        long_side, short_side = max(rw, rh), max(min(rw, rh), 1.0)
-        if long_side >= STACK_MIN_LEN and long_side / short_side >= SCRATCH_MIN_ASPECT:
-            scratches.append(c)
-    info = {"frames": len(cards), "global_median_residual": gmed, "candidates": len(contours), "score": score}
-    return scratches, mask, info
-
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -217,6 +37,8 @@ def detect_scratches_stack(cards):
 # 3) gemiddelde langs lijnstukken in 24 richtingen: lijn > puntje (sterretje) of vlek (holo)
 # 4) drempel t.o.v. de lokale ruis (holo-vlakken zijn drukker), hysterese, vormfilter (lang en dun)
 # ---------------------------------------------------------------------------------------------------------------
+
+
 _KERNEL_CACHE = {}
 
 
@@ -290,13 +112,10 @@ def _abs_ridge(img, s):
     return np.maximum(np.abs((xx + yy) / 2 + t), np.abs((xx + yy) / 2 - t)) * s * s
 
 
-def scratch_response(cards, v=None):
-    """Lijnsterkte-beeld voor krassen. Gekozen na vergelijking van 6 filters op gelabelde scans:
-    'absridge_range' = per opname de sterkte van een dunne lijn (licht OF donker: de zwart-witte kras-rand),
-    dan het verschil tussen de sterkste en zwakste opname. Een kras verandert per hoek, print niet."""
-    method = getattr(C, "VAR_FILTER", "absridge_range")
-    if method == "var_ridge":
-        return _bright_ridge(v if v is not None else variation_map(cards), VAR_RIDGE_SIGMA)
+def scratch_response(cards):
+    """Lijnsterkte-beeld voor krassen ('absridge_range', bij minder dan VAR_DEV_MIN_FRAMES opnames, o.a. voor de
+    kreukzoeker op de basisopnames): per opname de sterkte van een dunne lijn (licht OF donker: de zwart-witte
+    kras-rand), dan het verschil tussen de sterkste en zwakste opname. Een kras verandert per hoek, print niet."""
     g = _norm_stack(cards)
     A = np.stack([_abs_ridge(x, 1.2) for x in g])
     return A.max(0) - A.min(0)
@@ -333,6 +152,8 @@ def crease_score(gmax):
 # opname wordt geschaald op haar eigen ruis, zodat een korrelige (holo) opname niet alles overstemt. Tot slot
 # max over opnames, en per pixel (max - mediaan) over de richtingen: alleen lijnvormige structuur telt.
 # ---------------------------------------------------------------------------------------------------------------
+
+
 def _dedupe(contours, shape, cover=0.6):
     order = sorted(range(len(contours)), key=lambda i: -cv2.contourArea(contours[i]))
     taken = np.zeros(shape, np.uint8)
@@ -373,7 +194,7 @@ def _asym_limit(c, base, use_dev):
 
 
 def _use_frame_dev(cards):
-    return getattr(C, "VAR_FILTER", "") == "frame_dev" and len(cards) >= getattr(C, "VAR_DEV_MIN_FRAMES", 9)
+    return len(cards) >= C.VAR_DEV_MIN_FRAMES
 
 
 def frame_deviation_response(cards, s=None, L=None, n=16, tol=2):
@@ -420,7 +241,7 @@ def detect_scratches_variation(cards):
         resp = frame_deviation_response(cards)
         resp[~valid] = 0
     else:
-        r = scratch_response(cards, v)
+        r = scratch_response(cards)
         r[~valid] = 0
         A = np.stack([cv2.filter2D(r, -1, k) for k in _line_kernels(VAR_LINE_LEN)])
         resp = A.max(0) - np.median(A, 0)             # richtingsgebonden deel
@@ -439,7 +260,7 @@ def detect_scratches_variation(cards):
     inner[m:h - m, m:w - m] = True
     z = np.where(inner, z, 0)
 
-    thr = getattr(C, "VAR_DEV_SCORE_THR", VAR_SCORE_THR) if use_dev else VAR_SCORE_THR
+    thr = C.VAR_DEV_SCORE_THR if use_dev else VAR_SCORE_THR
     grow = (z > thr).astype(np.uint8)
     if use_dev:
         # rechte horizontale/verticale printlijnen (kader van de illustratie) eruit knippen, zodat een kras die
@@ -458,14 +279,14 @@ def detect_scratches_variation(cards):
     for c in contours:
         (_, _), (a, b), _ = cv2.minAreaRect(c)
         lo, sh = max(a, b), max(min(a, b), 1.0)
-        if lo >= (getattr(C, "VAR_DEV_MIN_LEN", VAR_MIN_LEN) if use_dev else VAR_MIN_LEN) and lo / sh >= VAR_MIN_ASPECT:
+        if lo >= (C.VAR_DEV_MIN_LEN if use_dev else VAR_MIN_LEN) and lo / sh >= VAR_MIN_ASPECT:
             scratches.append(c)
     scratches = _join_pieces(scratches)
     # print (holo-bogen, gekleurde lijnen) wegfilteren: een kras glimt WIT, print-lijnen zijn gekleurd
     med_img = cv2.GaussianBlur(np.median(_norm_stack(cards), 0), (0, 0), 1.5)
-    max_asym = getattr(C, "VAR_DEV_MAX_ASYM", 0.45) if use_dev else C.VAR_MAX_ASYM_SCRATCH
-    max_chroma = getattr(C, "VAR_DEV_MAX_CHROMA", VAR_MAX_CHROMA) if use_dev else VAR_MAX_CHROMA
-    scratches = [c for c in scratches if _line_chroma(cards, c) <= max_chroma and not _is_frame_line(c)
+    max_asym = C.VAR_DEV_MAX_ASYM if use_dev else C.VAR_MAX_ASYM_SCRATCH
+    max_chroma = C.VAR_DEV_MAX_CHROMA if use_dev else VAR_MAX_CHROMA
+    scratches = [c for c in scratches if _line_chroma(cards, c) <= max_chroma and not _print_frame(med_img, c)
                  and _edge_asymmetry(med_img, c) <= (C.VAR_DEV_MAX_ASYM_LONG if use_dev else max_asym)
                  and (_glints(cards, c) if not use_dev else not _always_visible(cards, c))]
     # volledige lengte: elke kras natrekken langs de lijn met een lagere drempel
@@ -475,9 +296,9 @@ def detect_scratches_variation(cards):
     if use_dev:
         # na het natrekken: korte losse stukjes (lettertekens, stukjes holo-boog) tellen niet; echte krassen
         # worden door het natrekken lang. Dubbele (overlappende) contouren van dezelfde kras samenvoegen.
-        min_final = getattr(C, "VAR_DEV_MIN_FINAL_LEN", 80)
+        min_final = C.VAR_DEV_MIN_FINAL_LEN
         scratches = [c for c in scratches if max(cv2.minAreaRect(c)[1]) >= min_final and not _always_visible(cards, c)
-                     and not _is_frame_line(c)]
+                     and not _print_frame(med_img, c)]
         scratches = _dedupe(scratches, (h, w))
     return scratches, mask, {"frames": len(cards), "score": z_trace, "variation": v,
                              "crease_score": crease_score(gmax), "median": med_img}
@@ -488,6 +309,8 @@ def detect_scratches_variation(cards):
 # beste ononderbroken pad over de volle breedte (en hoogte), daarna getoetst: genoeg steun, en het moet een
 # lijn OP een vlak zijn (geen printrand zoals het kader van de illustratie).
 # ---------------------------------------------------------------------------------------------------------------
+
+
 def _dp_path(Z, pen=0.6):
     H, W = Z.shape
     acc = Z[:, 0].copy()
@@ -607,6 +430,12 @@ def detect_creases(info, n_candidates=4):
                           "center": (float(path[:, 0].mean()), float(path[:, 1].mean())),
                           "area_px": float(L * 3), "area_mm2": float(L * 3) / PX_PER_MM ** 2})
     return found
+
+
+def _print_frame(med_img, c):
+    """Kaarsrechte horizontale/verticale lijn die ook een rand tussen twee verschillende vlakken is = kader van de
+    print. Een even rechte lijn met aan beide kanten hetzelfde vlak (bv. een verticale kras) is geen kader."""
+    return _is_frame_line(c) and _edge_asymmetry(med_img, c) > getattr(C, "VAR_FRAME_MIN_ASYM", 0.3)
 
 
 def _is_frame_line(c, max_angle_deg=1.5, max_dev_px=1.5, min_len=80):
@@ -755,3 +584,99 @@ def _join_pieces(contours, gap=VAR_JOIN_GAP, max_angle=22.0):
             if changed:
                 break
     return cs
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Deukdetectie: werkt met ALLE uitgelijnde opnames (kantelingen x LED's, >= DENT_BLOB_MIN_FRAMES).
+# Een deuk(je) is een klein, compact plekje waar het oppervlak anders staat: onder sommige licht-/kanteljhoeken
+# licht het op of wordt het donker, terwijl de print (sterretjes, bol, tekst) in elke opname op dezelfde plek staat.
+# Per opname een bandfilter (verschil van twee Gaussians: plekjes van ~1-4 mm) op het log-beeld, dan het verschil
+# met de MEDIAAN over alle opnames (print valt weg; DENT_BLOB_TOL px uitlijntolerantie), geschaald op de ruis van
+# elke opname, max over opnames en schalen, en tot slot gedeeld door de lokale ruis (holo-vlakken zijn onrustiger).
+# Lijnvormige plekken (krassen/kreuken) en plekken die op een kras/kreuk liggen worden geen deuk.
+# ---------------------------------------------------------------------------------------------------------------
+
+
+def _log_norm(cards):
+    g = np.stack([cv2.cvtColor(c, cv2.COLOR_BGR2GRAY).astype(np.float32) for c in cards])
+    g = g / (cv2.GaussianBlur(g.mean(0), (0, 0), 15) + 5)[None]
+    return np.log(np.maximum(g, 0.02))
+
+
+def _blob_deviation(g, s1, s2, tol):
+    B = np.stack([cv2.GaussianBlur(x, (0, 0), s1) - cv2.GaussianBlur(x, (0, 0), s2) for x in g])
+    F = len(B)
+    med = np.partition(B, F // 2, axis=0)[F // 2] if F % 2 else np.median(B, 0)
+    se = np.ones((2 * tol + 1, 2 * tol + 1), np.uint8)
+    lo, hi = cv2.erode(med, se), cv2.dilate(med, se)
+    D = np.abs(B - np.clip(B, lo[None], hi[None]))      # log-eenheden (0.1 = ~10% helderheidsverschil)
+    return D.max(0)
+
+
+def _local_z(M, valid, sig, floor=0.0):
+    vals = M[valid]
+    med = float(np.median(vals))
+    mad = max(float(np.median(np.abs(vals - med))) * 1.4826, floor) + 1e-6
+    dev = np.where(valid, np.minimum(np.abs(M - med), 2.5 * mad), 0).astype(np.float32)
+    wg = cv2.GaussianBlur(valid.astype(np.float32), (0, 0), sig) + 1e-3
+    loc = cv2.GaussianBlur(dev, (0, 0), sig) / wg * 1.25
+    return ((M - med) / np.maximum(loc, mad)).astype(np.float32)
+
+
+def blob_score(cards):
+    """Deukscore-beeld (eenheden lokale ruis) uit >= DENT_BLOB_MIN_FRAMES uitgelijnde opnames."""
+    g = _log_norm(cards)
+    h, w = g.shape[1:]
+    m = int(DENT_EDGE_MARGIN * 0.55 * min(h, w))
+    valid = np.zeros((h, w), bool)
+    valid[m:h - m, m:w - m] = True
+    Z = np.max([_local_z(_blob_deviation(g, s1, s2, C.DENT_BLOB_TOL), valid, DENT_NOISE_SIGMA, C.DENT_BLOB_ABS_NOISE)
+                for s1, s2 in C.DENT_BLOB_SCALES], 0)
+    Z[~valid] = 0
+    return Z
+
+
+def detect_dents_blob(cards, line_mask=None):
+    """cards: lijst uitgelijnde BGR-kaartbeelden (alle opnames). line_mask: krassen+kreuken (255) die geen deuk zijn.
+    Retourneert (deuken, scorebeeld)."""
+    Z = blob_score(cards)
+    seed = Z > C.DENT_BLOB_THR
+    grow = (Z > C.DENT_BLOB_THR * 0.5).astype(np.uint8)
+    n, lab, st, cen = cv2.connectedComponentsWithStats(grow, connectivity=8)
+    keep = np.zeros(n, bool)
+    keep[np.unique(lab[seed])] = True
+    keep[0] = False
+    excl = None
+    if line_mask is not None and line_mask.any():
+        excl = cv2.dilate((line_mask > 0).astype(np.uint8), np.ones((15, 15), np.uint8)) > 0
+    out = []
+    for i in np.nonzero(keep)[0]:
+        comp = (lab == i)
+        ys, xs = np.nonzero(comp & seed)
+        if excl is not None and excl[ys, xs].mean() > 0.3:
+            continue                                # ligt op een kras/kreuk
+        cm = comp.astype(np.uint8) * 255
+        cs, _ = cv2.findContours(cm, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        c = max(cs, key=cv2.contourArea)
+        (_, _), (a, b), _ = cv2.minAreaRect(c)
+        lo, sh = max(a, b), max(min(a, b), 1.0)
+        if lo > C.DENT_BLOB_MAX_SIZE or lo / sh > C.DENT_BLOB_MAX_ASPECT:
+            continue                                # te groot of lijnvormig: geen deukje
+        area = float(max(cv2.contourArea(c), comp.sum()))
+        out.append({"contour": c, "area_px": area, "area_mm2": area / (PX_PER_MM ** 2),
+                    "center": (float(cen[i][0]), float(cen[i][1])), "long_side": float(lo), "kind": "deuk",
+                    "score": float(Z[comp].max())})
+    # lobben van hetzelfde deukje (licht + donker deel) samenvoegen
+    out.sort(key=lambda d: -d["score"])
+    merged = []
+    for d in out:
+        for k in merged:
+            if np.hypot(d["center"][0] - k["center"][0], d["center"][1] - k["center"][1]) <= C.DENT_BLOB_MERGE:
+                pts = np.vstack([k["contour"], d["contour"]])
+                k["contour"] = cv2.convexHull(pts)
+                k["area_px"] += d["area_px"]
+                k["area_mm2"] = k["area_px"] / (PX_PER_MM ** 2)
+                break
+        else:
+            merged.append(d)
+    return merged, Z

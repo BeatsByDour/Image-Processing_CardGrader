@@ -3,10 +3,10 @@ Lenskalibratie (schaakbord) voor de brede lens van de Razer Kiyo.
 Print een schaakbord (standaard 9x6 BINNENHOEKEN = 10x7 vakjes), plak het plat op karton en maak 15-25 foto's
 vanuit verschillende hoeken en afstanden, ook met het bord dicht bij de beeldranden.
 
-  python calibrate_lens.py --live --cam 1            (spatie = foto, Enter/Esc = klaar)
-  python calibrate_lens.py --folder kalibratiefotos  (bestaande foto's)
+  python calibrateLens.py --live --cam 1            (spatie = foto, Enter/Esc = klaar)
+  python calibrateLens.py --folder kalibratiefotos  (bestaande foto's)
 
-Uitvoer: calibration.npz (gebruikt door camera.py). Goede kalibratie: RMS-fout < 0,5 px.
+Uitvoer: calibration.npz (gebruikt door main.py als lenscorrectie). Goede kalibratie: RMS-fout < 0,5 px.
 """
 import argparse
 import glob
@@ -72,7 +72,7 @@ def main():
             if c is not None:
                 obj.append(objp); imgs.append(c)
     elif args.live:
-        from camera import open_camera, apply_settings
+        from hardware import open_camera, apply_settings
         cap = open_camera(args.cam, 1920, 1080)
         if cap is None:
             raise SystemExit("Camera niet geopend")
